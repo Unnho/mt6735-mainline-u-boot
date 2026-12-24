@@ -272,6 +272,8 @@ static void acm_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct f_acm *f_acm = func_to_acm(f);
 
+	if (f_acm->cyclic)
+		cyclic_unregister(f_acm->cyclic);
 	if (default_acm_function == f_acm)
 		default_acm_function = NULL;
 
