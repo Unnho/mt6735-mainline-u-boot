@@ -21,86 +21,351 @@ DECLARE_GLOBAL_DATA_PTR;
 #ifdef CONFIG_OF_BOARD_SETUP
 #define SIMPLEFB_BASE	0x7f000000ULL
 #define SIMPLEFB_SIZE	0x1000000ULL
+#define SIMPLEFB_END	(SIMPLEFB_BASE + SIMPLEFB_SIZE)
 
-static int fdt_pack_fb_reg(u32 *reg, int ac, int sc)
+static int fdt_pack_fb_reg(fdt32_t *reg, int ac, int sc, u64 base, u64 size)
 {
-	if (ac == 1 && sc == 1) {
-		reg[0] = cpu_to_fdt32(SIMPLEFB_BASE);
-		reg[1] = cpu_to_fdt32(SIMPLEFB_SIZE);
-		return 2;
+	if (ac == 1) {
+		if (base > 0xffffffffULL)
+			return -FDT_ERR_BADSTRUCTURE;
+		reg[0] = cpu_to_fdt32((u32)base);
+	} else if (ac == 2) {
+		reg[0] = cpu_to_fdt32(base >> 32);
+		reg[1] = cpu_to_fdt32(base);
+	} else {
+		return -FDT_ERR_BADSTRUCTURE;
 	}
 
-	if (ac == 2 && sc == 2) {
-		reg[0] = cpu_to_fdt32(SIMPLEFB_BASE >> 32);
-		reg[1] = cpu_to_fdt32(SIMPLEFB_BASE);
-		reg[2] = cpu_to_fdt32(SIMPLEFB_SIZE >> 32);
-		reg[3] = cpu_to_fdt32(SIMPLEFB_SIZE);
-		return 4;
+	if (sc == 1) {
+		if (size > 0xffffffffULL)
+			return -FDT_ERR_BADSTRUCTURE;
+		reg[ac] = cpu_to_fdt32((u32)size);
+	} else if (sc == 2) {
+		reg[ac] = cpu_to_fdt32(size >> 32);
+		reg[ac + 1] = cpu_to_fdt32(size);
+	} else {
+		return -FDT_ERR_BADSTRUCTURE;
 	}
 
-	return -FDT_ERR_BADSTRUCTURE;
+	return ac + sc;
+}
+
+static int fdt_parse_fb_reg(const fdt32_t *reg, int ac, int sc,
+			    u64 *base, u64 *size)
+{
+	int idx = 0;
+	u64 b, s;
+
+	if (ac == 1) {
+		b = fdt32_to_cpu(reg[idx++]);
+	} else if (ac == 2) {
+		b = ((u64)fdt32_to_cpu(reg[idx]) << 32) |
+		    fdt32_to_cpu(reg[idx + 1]);
+		idx += 2;
+	} else {
+		return -FDT_ERR_BADSTRUCTURE;
+	}
+
+	if (sc == 1) {
+		s = fdt32_to_cpu(reg[idx++]);
+	} else if (sc == 2) {
+		s = ((u64)fdt32_to_cpu(reg[idx]) << 32) |
+		    fdt32_to_cpu(reg[idx + 1]);
+		idx += 2;
+	} else {
+		return -FDT_ERR_BADSTRUCTURE;
+	}
+
+	*base = b;
+	*size = s;
+	return idx;
+}
+
+/* Return 1 if no-map reserved-memory nodes cover the whole FB window. */
+static int fdt_fb_is_covered(const void *blob, int rsv, int ac, int sc)
+{
+	const int cells = ac + sc;
+	u64 cursor = SIMPLEFB_BASE;
+	int node;
+
+	while (cursor < SIMPLEFB_END) {
+		u64 best = cursor;
+
+		fdt_for_each_subnode(node, blob, rsv) {
+			const fdt32_t *reg;
+			int len, i;
+
+			if (!fdt_getprop(blob, node, "no-map", NULL))
+				continue;
+
+			reg = fdt_getprop(blob, node, "reg", &len);
+			if (!reg || len < cells * (int)sizeof(*reg))
+				continue;
+
+			for (i = 0; i + cells <= len / (int)sizeof(*reg);
+			     i += cells) {
+				u64 base, size, r_end;
+
+				if (fdt_parse_fb_reg(&reg[i], ac, sc,
+						     &base, &size) != cells)
+					return -FDT_ERR_BADSTRUCTURE;
+				if (!size)
+					continue;
+
+				r_end = base + size;
+				if (r_end < base)
+					r_end = ~0ULL;
+				if (base <= cursor && r_end > cursor) {
+					if (r_end > SIMPLEFB_END)
+						r_end = SIMPLEFB_END;
+					if (r_end > best)
+						best = r_end;
+				}
+			}
+		}
+
+		if (best <= cursor)
+			return 0;
+		cursor = best;
+	}
+
+	return 1;
+}
+
+/* Return 1 if an existing reserved-memory node overlaps the FB window. */
+static int fdt_node_overlaps_fb(const void *blob, int node, int ac, int sc)
+{
+	const int cells = ac + sc;
+	const fdt32_t *reg;
+	int len, i;
+
+	reg = fdt_getprop(blob, node, "reg", &len);
+	if (!reg || len < cells * (int)sizeof(*reg))
+		return 0;
+
+	for (i = 0; i + cells <= len / (int)sizeof(*reg); i += cells) {
+		u64 base, size, r_end;
+
+		if (fdt_parse_fb_reg(&reg[i], ac, sc, &base, &size) != cells)
+			return -FDT_ERR_BADSTRUCTURE;
+		if (!size)
+			continue;
+
+		r_end = base + size;
+		if (r_end < base)
+			r_end = ~0ULL;
+		if (base < SIMPLEFB_END && r_end > SIMPLEFB_BASE)
+			return 1;
+	}
+
+	return 0;
+}
+
+/* Protect existing overlapping nodes before filling uncovered gaps. */
+static int fdt_fb_protect_existing(void *blob, int rsv, int ac, int sc)
+{
+	for (;;) {
+		int node, overlap, match = -1, ret;
+
+		fdt_for_each_subnode(node, blob, rsv) {
+			if (fdt_getprop(blob, node, "no-map", NULL))
+				continue;
+
+			overlap = fdt_node_overlaps_fb(blob, node, ac, sc);
+			if (overlap < 0)
+				return overlap;
+			if (overlap) {
+				match = node;
+				break;
+			}
+		}
+
+		if (match < 0)
+			return 0;
+
+		ret = fdt_setprop(blob, match, "no-map", NULL, 0);
+		if (ret)
+			return ret;
+	}
+}
+
+/* Find the first FB subrange not occupied by any reserved-memory node. */
+static int fdt_fb_find_gap(const void *blob, int rsv, int ac, int sc,
+			   u64 *gap_start, u64 *gap_end)
+{
+	const int cells = ac + sc;
+	u64 cursor = SIMPLEFB_BASE;
+
+	while (cursor < SIMPLEFB_END) {
+		u64 best = cursor;
+		u64 next = SIMPLEFB_END;
+		int node;
+
+		fdt_for_each_subnode(node, blob, rsv) {
+			const fdt32_t *reg;
+			int len, i;
+
+			reg = fdt_getprop(blob, node, "reg", &len);
+			if (!reg || len < cells * (int)sizeof(*reg))
+				continue;
+
+			for (i = 0; i + cells <= len / (int)sizeof(*reg);
+			     i += cells) {
+				u64 base, size, r_end;
+
+				if (fdt_parse_fb_reg(&reg[i], ac, sc,
+						     &base, &size) != cells)
+					return -FDT_ERR_BADSTRUCTURE;
+				if (!size)
+					continue;
+
+				r_end = base + size;
+				if (r_end < base)
+					r_end = ~0ULL;
+				if (base <= cursor && r_end > cursor) {
+					if (r_end > SIMPLEFB_END)
+						r_end = SIMPLEFB_END;
+					if (r_end > best)
+						best = r_end;
+				} else if (base > cursor && base < next) {
+					next = base;
+				}
+			}
+		}
+
+		if (best > cursor) {
+			cursor = best;
+			continue;
+		}
+
+		if (next > SIMPLEFB_END)
+			next = SIMPLEFB_END;
+		if (next <= cursor)
+			next = SIMPLEFB_END;
+		*gap_start = cursor;
+		*gap_end = next;
+		return 1;
+	}
+
+	return 0;
+}
+
+static int fdt_fb_add_reserved(void *blob, int rsv, int ac, int sc,
+			       u64 base, u64 size)
+{
+	fdt32_t reg[4];
+	char name[48];
+	int nreg, node = -FDT_ERR_EXISTS, ret, i;
+
+	nreg = fdt_pack_fb_reg(reg, ac, sc, base, size);
+	if (nreg < 0)
+		return nreg;
+
+	for (i = 0; i < 32; i++) {
+		if (!i)
+			snprintf(name, sizeof(name), "fb-reserved@%llx",
+				 (unsigned long long)base);
+		else
+			snprintf(name, sizeof(name), "fb-reserved-%d@%llx", i,
+				 (unsigned long long)base);
+
+		node = fdt_add_subnode(blob, rsv, name);
+		if (node != -FDT_ERR_EXISTS)
+			break;
+	}
+	if (node < 0)
+		return node;
+
+	ret = fdt_setprop(blob, node, "reg", reg, nreg * sizeof(*reg));
+	if (ret)
+		return ret;
+
+	return fdt_setprop(blob, node, "no-map", NULL, 0);
 }
 
 /*
  * Preserve the framebuffer initialized by LK at 0x7f000000..0x80000000.
  * The kernel DTB may already describe it under /chosen (simple-framebuffer);
  * never overwrite that node. Make sure the memory is reserved no-map so Linux
- * does not hand it to the page allocator.
+ * does not hand it to the page allocator. Existing no-map reserved-memory
+ * nodes (including split FB/consys coverage) are left untouched when they
+ * already cover the entire FB window; missing gaps are filled without
+ * overlapping existing reservations.
  */
 static int fdt_preserve_simplefb(void *blob)
 {
-	fdt32_t expected[4];
-	int ac, sc, nreg, rsv, node, len, ret;
+	int root_ac, root_sc, ac, sc, rsv, ret, covered;
 
-	ac = fdt_address_cells(blob, 0);
-	sc = fdt_size_cells(blob, 0);
-	nreg = fdt_pack_fb_reg((u32 *)expected, ac, sc);
-	if (nreg < 0)
-		return nreg;
+	root_ac = fdt_address_cells(blob, 0);
+	root_sc = fdt_size_cells(blob, 0);
+	if ((root_ac != 1 && root_ac != 2) ||
+	    (root_sc != 1 && root_sc != 2))
+		return -FDT_ERR_BADSTRUCTURE;
 
 	rsv = fdt_path_offset(blob, "/reserved-memory");
 	if (rsv < 0) {
 		rsv = fdt_find_or_add_subnode(blob, 0, "reserved-memory");
 		if (rsv < 0)
 			return rsv;
+	}
 
-		ret = fdt_setprop_u32(blob, rsv, "#address-cells", ac);
+	if (!fdt_getprop(blob, rsv, "#address-cells", NULL)) {
+		ret = fdt_setprop_u32(blob, rsv, "#address-cells", root_ac);
 		if (ret)
 			return ret;
-		ret = fdt_setprop_u32(blob, rsv, "#size-cells", sc);
+	}
+	if (!fdt_getprop(blob, rsv, "#size-cells", NULL)) {
+		ret = fdt_setprop_u32(blob, rsv, "#size-cells", root_sc);
 		if (ret)
 			return ret;
+	}
+	if (!fdt_getprop(blob, rsv, "ranges", NULL)) {
 		ret = fdt_setprop(blob, rsv, "ranges", NULL, 0);
 		if (ret)
 			return ret;
 	}
 
-	if (!fdt_getprop(blob, rsv, "#address-cells", NULL))
-		fdt_setprop_u32(blob, rsv, "#address-cells", ac);
-	if (!fdt_getprop(blob, rsv, "#size-cells", NULL))
-		fdt_setprop_u32(blob, rsv, "#size-cells", sc);
-	if (!fdt_getprop(blob, rsv, "ranges", NULL))
-		fdt_setprop(blob, rsv, "ranges", NULL, 0);
+	ac = fdt_address_cells(blob, rsv);
+	sc = fdt_size_cells(blob, rsv);
+	if ((ac != 1 && ac != 2) || (sc != 1 && sc != 2))
+		return -FDT_ERR_BADSTRUCTURE;
 
-	fdt_for_each_subnode(node, blob, rsv) {
-		const void *reg = fdt_getprop(blob, node, "reg", &len);
+	covered = fdt_fb_is_covered(blob, rsv, ac, sc);
+	if (covered < 0)
+		return covered;
+	if (covered)
+		return 0;
 
-		if (reg && len == nreg * sizeof(fdt32_t) &&
-		    !memcmp(reg, expected, len))
-			return fdt_setprop(blob, node, "no-map", NULL, 0);
-	}
-
-	node = fdt_add_subnode(blob, rsv, "memory@7f000000");
-	if (node == -FDT_ERR_EXISTS)
-		node = fdt_path_offset(blob, "/reserved-memory/memory@7f000000");
-	if (node < 0)
-		return node;
-
-	ret = fdt_setprop(blob, node, "reg", expected, nreg * sizeof(fdt32_t));
+	ret = fdt_fb_protect_existing(blob, rsv, ac, sc);
 	if (ret)
 		return ret;
 
-	return fdt_setprop(blob, node, "no-map", NULL, 0);
+	covered = fdt_fb_is_covered(blob, rsv, ac, sc);
+	if (covered < 0)
+		return covered;
+	if (covered)
+		return 0;
+
+	for (;;) {
+		u64 gap_start, gap_end;
+		int found;
+
+		found = fdt_fb_find_gap(blob, rsv, ac, sc,
+					&gap_start, &gap_end);
+		if (found < 0)
+			return found;
+		if (!found) {
+			covered = fdt_fb_is_covered(blob, rsv, ac, sc);
+			if (covered < 0)
+				return covered;
+			return covered ? 0 : -FDT_ERR_BADSTRUCTURE;
+		}
+
+		ret = fdt_fb_add_reserved(blob, rsv, ac, sc, gap_start,
+					  gap_end - gap_start);
+		if (ret)
+			return ret;
+	}
 }
 
 /*
