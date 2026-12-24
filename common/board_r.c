@@ -734,7 +734,9 @@ static init_fnc_t init_sequence_r[] = {
 #ifdef CONFIG_API
 	api_init,
 #endif
-//	console_init_r,		/* fully init console as a device */
+#if CONFIG_IS_ENABLED(SYS_CONSOLE_IS_IN_ENV)
+	console_init_r,		/* fully init console as a device */
+#endif
 #ifdef CONFIG_DISPLAY_BOARDINFO_LATE
 	console_announce_r,
 	show_board_info,
