@@ -4,17 +4,105 @@
  */
 #include <dm.h>
 #include <common.h>
+#include <fdt_support.h>
 #include <mmc.h>
 #include <init.h>
 #include <wdt.h>
 #include <asm/io.h>
 #include <asm/global_data.h>
 #include <linux/delay.h>
+#include <linux/libfdt.h>
 #include <configs/mt6735.h>
 #include <pwrap/pwrap.h>
 #include "mt6735_pwrap_hal.h"
 
 DECLARE_GLOBAL_DATA_PTR;
+
+#ifdef CONFIG_OF_BOARD_SETUP
+#define SIMPLEFB_BASE	0x7f000000ULL
+#define SIMPLEFB_SIZE	0x1000000ULL
+
+static int fdt_pack_fb_reg(u32 *reg, int ac, int sc)
+{
+	if (ac == 1 && sc == 1) {
+		reg[0] = cpu_to_fdt32(SIMPLEFB_BASE);
+		reg[1] = cpu_to_fdt32(SIMPLEFB_SIZE);
+		return 2;
+	}
+
+	if (ac == 2 && sc == 2) {
+		reg[0] = cpu_to_fdt32(SIMPLEFB_BASE >> 32);
+		reg[1] = cpu_to_fdt32(SIMPLEFB_BASE);
+		reg[2] = cpu_to_fdt32(SIMPLEFB_SIZE >> 32);
+		reg[3] = cpu_to_fdt32(SIMPLEFB_SIZE);
+		return 4;
+	}
+
+	return -FDT_ERR_BADSTRUCTURE;
+}
+
+/*
+ * Preserve the framebuffer initialized by LK at 0x7f000000..0x80000000.
+ * The kernel DTB may already describe it under /chosen (simple-framebuffer);
+ * never overwrite that node. Make sure the memory is reserved no-map so Linux
+ * does not hand it to the page allocator.
+ */
+static int fdt_preserve_simplefb(void *blob)
+{
+	fdt32_t expected[4];
+	int ac, sc, nreg, rsv, node, len, ret;
+
+	ac = fdt_address_cells(blob, 0);
+	sc = fdt_size_cells(blob, 0);
+	nreg = fdt_pack_fb_reg((u32 *)expected, ac, sc);
+	if (nreg < 0)
+		return nreg;
+
+	rsv = fdt_path_offset(blob, "/reserved-memory");
+	if (rsv < 0) {
+		rsv = fdt_find_or_add_subnode(blob, 0, "reserved-memory");
+		if (rsv < 0)
+			return rsv;
+
+		ret = fdt_setprop_u32(blob, rsv, "#address-cells", ac);
+		if (ret)
+			return ret;
+		ret = fdt_setprop_u32(blob, rsv, "#size-cells", sc);
+		if (ret)
+			return ret;
+	}
+
+	if (!fdt_getprop(blob, rsv, "#address-cells", NULL))
+		fdt_setprop_u32(blob, rsv, "#address-cells", ac);
+	if (!fdt_getprop(blob, rsv, "#size-cells", NULL))
+		fdt_setprop_u32(blob, rsv, "#size-cells", sc);
+
+	fdt_for_each_subnode(node, blob, rsv) {
+		const void *reg = fdt_getprop(blob, node, "reg", &len);
+
+		if (reg && len == nreg * sizeof(fdt32_t) &&
+		    !memcmp(reg, expected, len))
+			return fdt_setprop(blob, node, "no-map", NULL, 0);
+	}
+
+	node = fdt_add_subnode(blob, rsv, "memory@7f000000");
+	if (node == -FDT_ERR_EXISTS)
+		node = fdt_path_offset(blob, "/reserved-memory/memory@7f000000");
+	if (node < 0)
+		return node;
+
+	ret = fdt_setprop(blob, node, "reg", expected, nreg * sizeof(fdt32_t));
+	if (ret)
+		return ret;
+
+	return fdt_setprop(blob, node, "no-map", NULL, 0);
+}
+
+int ft_board_setup(void *blob, struct bd_info *bd)
+{
+	return fdt_preserve_simplefb(blob);
+}
+#endif
 
 int board_init(void)
 {
@@ -49,18 +137,32 @@ int mmc_get_env_dev(void)
 #endif
 
 #ifdef CONFIG_USB_MUSB_GADGET
-int board_late_init(void)
+static void mt6735_usb_gadget_probe(void)
 {
 	struct udevice *dev;
 	int ret;
 
-	if (CONFIG_IS_ENABLED(USB_GADGET)) {
-		ret = uclass_get_device(UCLASS_USB_GADGET_GENERIC, 0, &dev);
-		if (ret) {
-			pr_err("%s: Cannot find USB device\n", __func__);
-			return ret;
-		}
-	}
+	ret = uclass_get_device(UCLASS_USB_GADGET_GENERIC, 0, &dev);
+	if (ret)
+		pr_err("%s: Cannot find USB device\n", __func__);
+}
+
+#ifdef CONFIG_BOARD_EARLY_INIT_R
+int board_early_init_r(void)
+{
+	/* Legacy MUSB gadget needs to be initialized before console_init_r(). */
+	if (CONFIG_IS_ENABLED(USB_GADGET) &&
+	    !CONFIG_IS_ENABLED(DM_USB_GADGET))
+		mt6735_usb_gadget_probe();
+
+	return 0;
+}
+#endif
+
+int board_late_init(void)
+{
+	if (CONFIG_IS_ENABLED(USB_GADGET))
+		mt6735_usb_gadget_probe();
 
 	return 0;
 }
