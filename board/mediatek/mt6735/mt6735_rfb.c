@@ -127,7 +127,8 @@ static int fdt_dedupe_memory_nodes(void *blob)
 
 		type = fdt_getprop(blob, node, "device_type", &len);
 		if (strcmp(name, "memory") &&
-		    !(type && len >= 8 && !strcmp(type, "memory")) &&
+		    !(type && len >= (int)sizeof("memory") &&
+		      !strcmp(type, "memory")) &&
 		    strncmp(name, "memory@", 7))
 			continue;
 
