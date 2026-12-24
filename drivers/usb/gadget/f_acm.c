@@ -26,6 +26,7 @@
 #include <linux/usb/cdc.h>
 
 #define REQ_SIZE_MAX	512
+#define TX_BUF_SIZE	16384
 
 struct f_acm {
 	int ctrl_id;
@@ -515,16 +516,6 @@ static void __acm_tx(struct f_acm *f_acm)
 	} while (1);
 }
 
-static bool acm_connected(struct stdio_dev *dev)
-{
-	struct f_acm *f_acm = stdio_to_acm(dev);
-
-	/* give a chance to process udc irq */
-	usb_gadget_handle_interrupts(f_acm->controller_index);
-
-	return f_acm->connected;
-}
-
 static int acm_add(struct usb_configuration *c)
 {
 	struct f_acm *f_acm;
@@ -552,7 +543,7 @@ static int acm_add(struct usb_configuration *c)
 	}
 
 	buf_init(&f_acm->rx_buf, 2048);
-	buf_init(&f_acm->tx_buf, 2048);
+	buf_init(&f_acm->tx_buf, TX_BUF_SIZE);
 
 	if (!default_acm_function)
 		default_acm_function = f_acm;
@@ -586,6 +577,15 @@ static int acm_stdio_getc(struct stdio_dev *dev)
 	return c;
 }
 
+static bool acm_stdio_poll(struct f_acm *f_acm)
+{
+	/* Advance gadget enumeration even while the host is not connected. */
+	if (!f_acm->connected)
+		usb_gadget_handle_interrupts(f_acm->controller_index);
+
+	return f_acm->connected;
+}
+
 static void acm_stdio_putc(struct stdio_dev *dev, const char c)
 {
 	struct f_acm *f_acm = stdio_to_acm(dev);
@@ -595,7 +595,7 @@ static void acm_stdio_putc(struct stdio_dev *dev, const char c)
 
 	buf_push(&f_acm->tx_buf, &c, 1);
 
-	if (!f_acm->connected)
+	if (!acm_stdio_poll(f_acm))
 		return;
 
 	__acm_tx(f_acm);
@@ -612,7 +612,7 @@ static void acm_stdio_puts(struct stdio_dev *dev, const char *str)
 		buf_push(&f_acm->tx_buf, str++, 1);
 	}
 
-	if (!f_acm->connected)
+	if (!acm_stdio_poll(f_acm))
 		return;
 
 	__acm_tx(f_acm);
@@ -630,18 +630,18 @@ static int acm_stdio_start(struct stdio_dev *dev)
 	if (ret)
 		return ret;
 
-	if (default_acm_function)
-		dev->priv = default_acm_function;
-	else
+	if (!default_acm_function) {
+		g_dnl_unregister();
+		g_dnl_clear_detach();
 		return -ENODEV;
-
-	while (!acm_connected(dev)) {
-		if (ctrlc())
-			return -ECANCELED;
-
-		schedule();
 	}
 
+	dev->priv = default_acm_function;
+
+	/*
+	 * Do not block boot waiting for a USB host; output is buffered in
+	 * tx_buf and flushed as the host enumerates and connects.
+	 */
 	return 0;
 }
 
