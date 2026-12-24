@@ -70,12 +70,17 @@ static int fdt_preserve_simplefb(void *blob)
 		ret = fdt_setprop_u32(blob, rsv, "#size-cells", sc);
 		if (ret)
 			return ret;
+		ret = fdt_setprop(blob, rsv, "ranges", NULL, 0);
+		if (ret)
+			return ret;
 	}
 
 	if (!fdt_getprop(blob, rsv, "#address-cells", NULL))
 		fdt_setprop_u32(blob, rsv, "#address-cells", ac);
 	if (!fdt_getprop(blob, rsv, "#size-cells", NULL))
 		fdt_setprop_u32(blob, rsv, "#size-cells", sc);
+	if (!fdt_getprop(blob, rsv, "ranges", NULL))
+		fdt_setprop(blob, rsv, "ranges", NULL, 0);
 
 	fdt_for_each_subnode(node, blob, rsv) {
 		const void *reg = fdt_getprop(blob, node, "reg", &len);
@@ -98,8 +103,54 @@ static int fdt_preserve_simplefb(void *blob)
 	return fdt_setprop(blob, node, "no-map", NULL, 0);
 }
 
+/*
+ * arch_fixup_fdt() calls fdt_fixup_memory_banks(), which creates a plain
+ * /memory node because it does not match the mainline DTB's named
+ * /memory@40000000 node. Keep the mainline 3 GiB memory node and remove the
+ * duplicate /memory node so Linux sees exactly one memory range.
+ */
+static int fdt_dedupe_memory_nodes(void *blob)
+{
+	int root, node, memory_node = -1, plain_memory = -1;
+
+	root = fdt_path_offset(blob, "/");
+	if (root < 0)
+		return root;
+
+	fdt_for_each_subnode(node, blob, root) {
+		const char *name = fdt_get_name(blob, node, NULL);
+		const void *type;
+		int len;
+
+		if (!name)
+			continue;
+
+		type = fdt_getprop(blob, node, "device_type", &len);
+		if (strcmp(name, "memory") &&
+		    !(type && len >= 8 && !strcmp(type, "memory")) &&
+		    strncmp(name, "memory@", 7))
+			continue;
+
+		if (!strcmp(name, "memory"))
+			plain_memory = node;
+		else if (memory_node < 0)
+			memory_node = node;
+	}
+
+	if (memory_node >= 0 && plain_memory >= 0)
+		return fdt_del_node(blob, plain_memory);
+
+	return 0;
+}
+
 int ft_board_setup(void *blob, struct bd_info *bd)
 {
+	int ret;
+
+	ret = fdt_dedupe_memory_nodes(blob);
+	if (ret)
+		return ret;
+
 	return fdt_preserve_simplefb(blob);
 }
 #endif
