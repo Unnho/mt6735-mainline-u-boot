@@ -455,7 +455,7 @@
 &usb0 {
 	status = "okay";
 
-	vbus-supply = <&vusb33>;
+	vusb33-supply = <&vusb33>;
 
 	pinctrl-names = "default", "otg";
 	pinctrl-0 = <&usb_pins_a>;
