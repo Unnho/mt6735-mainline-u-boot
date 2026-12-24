@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Minimal U-Boot device tree for Motorola Moto E4 Plus (nicklaus)
+ */
+
+/dts-v1/;
+#include "mt6735-common.dtsi"
+
+/ {
+	model = "Motorola Moto E4 Plus (nicklaus)";
+	compatible = "motorola,nicklaus", "mediatek,mt6735m", "mediatek,mt6735";
+
+	/*
+	 * Keep U-Boot's usable low RAM below the LK framebuffer window at
+	 * 0x7f000000..0x80000000. The second bank is passed on to Linux by
+	 * arch_fixup_fdt() so the kernel sees all 3 GiB minus the FB hole.
+	 */
+	memory {
+		device_type = "memory";
+		reg = <0x40000000 0x3f000000 0x80000000 0x80000000>;
+	};
+};
+
+&usb0 {
+	dr_mode = "peripheral";
+};
