@@ -16,6 +16,7 @@
 #include <dm/devres.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 
 #include <dt-bindings/phy/phy.h>
 
@@ -23,6 +24,7 @@
 /* banks shared by multiple phys */
 #define SSUSB_SIFSLV_V1_SPLLC		0x000	/* shared by u3 phys */
 #define SSUSB_SIFSLV_V1_U2FREQ		0x100	/* shared by u2 phys */
+#define SSUSB_SIFSLV_V1_U2FREQ_MT6735	0xf00	/* MT6735 FMREG bank */
 #define SSUSB_SIFSLV_V1_CHIP		0x300	/* shared by u3 phys */
 /* u2 phy bank */
 #define SSUSB_SIFSLV_V1_U2PHY_COM	0x000
@@ -50,6 +52,20 @@
 #define PA5_RG_U2_HSTX_SRCTRL		GENMASK(14, 12)
 #define PA5_RG_U2_HSTX_SRCTRL_VAL(x)	((0x7 & (x)) << 12)
 #define PA5_RG_U2_HS_100U_U3_EN		BIT(11)
+
+#define U3P_U2FREQ_FMCR0		0x00
+#define P2F_RG_MONCLK_SEL		GENMASK(27, 26)
+#define P2F_RG_FREQDET_EN		BIT(24)
+#define P2F_RG_CYCLECNT			GENMASK(23, 0)
+
+#define U3P_U2FREQ_VALUE		0x0c
+
+#define U3P_U2FREQ_FMMONR1		0x10
+#define P2F_USB_FM_VALID		BIT(0)
+#define P2F_RG_FRCK_EN			BIT(8)
+
+#define U3P_SR_COEF_DIVISOR		1000
+#define U3P_FM_DET_CYCLE_CNT		1024
 
 #define U3P_USBPHYACR6			0x018
 #define PA6_RG_U2_BC11_SW_EN		BIT(23)
@@ -87,6 +103,7 @@
 
 #define U3P_U2PHYDTM1			0x06C
 #define P2C_RG_UART_EN			BIT(16)
+#define P2C_FORCE_ENTER_DEVICE_MODE	BIT(10)
 #define P2C_FORCE_IDDIG			BIT(9)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
@@ -270,6 +287,7 @@ struct mtk_tphy {
 	struct udevice *dev;
 	void __iomem *sif_base;
 	enum mtk_phy_version version;
+	bool mt6735;
 	struct mtk_phy_instance **phys;
 	int nphys;
 };
@@ -280,9 +298,11 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 
 	/* switch to USB function, and enable usb pll */
-	clrsetbits_le32(u2_banks->com + U3P_U2PHYDTM0,
-			P2C_FORCE_UART_EN | P2C_FORCE_SUSPENDM,
-			P2C_RG_XCVRSEL_VAL(1) | P2C_RG_DATAIN_VAL(0));
+	clrbits_le32(u2_banks->com + U3P_U2PHYDTM0,
+		     P2C_FORCE_UART_EN | P2C_FORCE_SUSPENDM);
+
+	clrbits_le32(u2_banks->com + U3P_U2PHYDTM0,
+		     P2C_RG_XCVRSEL | P2C_RG_DATAIN | P2C_DTM0_PART_MASK);
 
 	clrbits_le32(u2_banks->com + U3P_U2PHYDTM1, P2C_RG_UART_EN);
 	setbits_le32(u2_banks->com + U3P_USBPHYACR0, PA0_RG_USB20_INTR_EN);
@@ -293,15 +313,69 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
 	clrbits_le32(u2_banks->com + U3P_U2PHYACR4, P2C_U2_GPIO_CTR_MSK);
 
 	/* DP/DM BC1.1 path Disable */
+	clrbits_le32(u2_banks->com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
 	clrsetbits_le32(u2_banks->com + U3P_USBPHYACR6,
-			PA6_RG_U2_BC11_SW_EN | PA6_RG_U2_SQTH,
-			PA6_RG_U2_SQTH_VAL(2));
-
-	/* set HS slew rate */
-	clrsetbits_le32(u2_banks->com + U3P_USBPHYACR5,
-			PA5_RG_U2_HSTX_SRCTRL, PA5_RG_U2_HSTX_SRCTRL_VAL(4));
+			PA6_RG_U2_SQTH, PA6_RG_U2_SQTH_VAL(2));
 
 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, instance->index);
+}
+
+static void hs_slew_rate_calibrate(struct mtk_tphy *tphy,
+				   struct mtk_phy_instance *instance)
+{
+	struct u2phy_banks *u2_banks = &instance->u2_banks;
+	void __iomem *fmreg = u2_banks->fmreg;
+	void __iomem *com = u2_banks->com;
+	u32 tmp, value;
+	int fm_out, calibration_val;
+
+	/* enable USB ring oscillator */
+	setbits_le32(com + U3P_USBPHYACR5, PA5_RG_U2_HSTX_SRCAL_EN);
+	udelay(1);
+
+	/* enable free run clock */
+	setbits_le32(fmreg + U3P_U2FREQ_FMMONR1, P2F_RG_FRCK_EN);
+
+	/* set cycle count as 1024, and select u2 channel */
+	tmp = readl(fmreg + U3P_U2FREQ_FMCR0);
+	tmp &= ~(P2F_RG_CYCLECNT | P2F_RG_MONCLK_SEL);
+	tmp |= U3P_FM_DET_CYCLE_CNT;
+	if (tphy->version == MTK_TPHY_V1)
+		tmp |= (instance->index >> 1) << 26;
+	writel(tmp, fmreg + U3P_U2FREQ_FMCR0);
+
+	/* enable frequency meter */
+	setbits_le32(fmreg + U3P_U2FREQ_FMCR0, P2F_RG_FREQDET_EN);
+
+	readl_poll_timeout(fmreg + U3P_U2FREQ_FMMONR1, tmp,
+			   tmp & P2F_USB_FM_VALID, 200);
+
+	value = readl(fmreg + U3P_U2FREQ_VALUE);
+
+	/* disable frequency meter */
+	clrbits_le32(fmreg + U3P_U2FREQ_FMCR0, P2F_RG_FREQDET_EN);
+
+	/* disable free run clock */
+	clrbits_le32(fmreg + U3P_U2FREQ_FMMONR1, P2F_RG_FRCK_EN);
+
+	/* src_ref_clk = 26 MHz, src_coef = 28 (MT6735/T-PHY V1 defaults). */
+	fm_out = value;
+	if (fm_out) {
+		tmp = (26 * 28 * U3P_FM_DET_CYCLE_CNT) / fm_out;
+		calibration_val = DIV_ROUND_CLOSEST(tmp,
+						    U3P_SR_COEF_DIVISOR);
+	} else {
+		calibration_val = 4;
+	}
+	dev_dbg(tphy->dev, "phy:%d, fm_out:%d, calib:%d\n",
+		instance->index, fm_out, calibration_val);
+
+	/* set HS slew rate */
+	clrsetbits_le32(com + U3P_USBPHYACR5, PA5_RG_U2_HSTX_SRCTRL,
+			PA5_RG_U2_HSTX_SRCTRL_VAL(calibration_val));
+
+	/* disable USB ring oscillator */
+	clrbits_le32(com + U3P_USBPHYACR5, PA5_RG_U2_HSTX_SRCAL_EN);
 }
 
 static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
@@ -309,15 +383,18 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 {
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 
-	clrbits_le32(u2_banks->com + U3P_U2PHYDTM0,
-		     P2C_RG_XCVRSEL | P2C_RG_DATAIN | P2C_DTM0_PART_MASK);
-
 	/* OTG Enable */
 	setbits_le32(u2_banks->com + U3P_USBPHYACR6,
 		     PA6_RG_U2_OTG_VBUSCMP_EN);
 
-	clrsetbits_le32(u2_banks->com + U3P_U2PHYDTM1,
-			P2C_RG_SESSEND, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+	setbits_le32(u2_banks->com + U3P_U2PHYDTM1,
+		     P2C_RG_VBUSVALID | P2C_RG_AVALID);
+	clrbits_le32(u2_banks->com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
+
+	/* MT6735 requires forcing the PHY into device mode for USB to work. */
+	if (tphy->mt6735)
+		setbits_le32(u2_banks->com + U3P_U2PHYDTM1,
+			     P2C_FORCE_ENTER_DEVICE_MODE);
 
 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, instance->index);
 }
@@ -502,7 +579,12 @@ static void phy_v1_banks_init(struct mtk_tphy *tphy,
 	switch (instance->type) {
 	case PHY_TYPE_USB2:
 		u2_banks->misc = NULL;
-		u2_banks->fmreg = tphy->sif_base + SSUSB_SIFSLV_V1_U2FREQ;
+		if (tphy->mt6735)
+			u2_banks->fmreg = tphy->sif_base +
+					  SSUSB_SIFSLV_V1_U2FREQ_MT6735;
+		else
+			u2_banks->fmreg = tphy->sif_base +
+					  SSUSB_SIFSLV_V1_U2FREQ;
 		u2_banks->com = instance->port_base + SSUSB_SIFSLV_V1_U2PHY_COM;
 		break;
 	case PHY_TYPE_USB3:
@@ -591,10 +673,13 @@ static int mtk_phy_power_on(struct phy *phy)
 	struct mtk_tphy *tphy = dev_get_priv(phy->dev);
 	struct mtk_phy_instance *instance = tphy->phys[phy->id];
 
-	if (instance->type == PHY_TYPE_USB2)
+	if (instance->type == PHY_TYPE_USB2) {
 		u2_phy_instance_power_on(tphy, instance);
-	else if (instance->type == PHY_TYPE_PCIE)
+		if (tphy->mt6735)
+			hs_slew_rate_calibrate(tphy, instance);
+	} else if (instance->type == PHY_TYPE_PCIE) {
 		pcie_phy_instance_power_on(tphy, instance);
+	}
 
 	return 0;
 }
@@ -697,6 +782,7 @@ static int mtk_tphy_probe(struct udevice *dev)
 
 	tphy->dev = dev;
 	tphy->version = dev_get_driver_data(dev);
+	tphy->mt6735 = of_machine_is_compatible("mediatek,mt6735");
 
 	/* v1 has shared banks for usb/pcie mode, */
 	/* but not for sata mode */
